@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+.vscode/
+.idea/
+*.tsbuildinfo
+
+# Private uploaded files (identity documents, photos)
+server/storage/

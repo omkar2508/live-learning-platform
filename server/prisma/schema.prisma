@@ -1,0 +1,1184 @@
+// Module 1 — Identity & Access
+// One human = one User. Role-specific data lives in profiles that extend the User.
+// Roles are derived from profiles (AdminProfile, TeacherProfile[isMainTeacher], StudentProfile).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+/// Effective platform roles. Derived from profiles at runtime; persisted only as
+/// historical snapshots (e.g. on audit records).
+enum Role {
+  ADMIN
+  MAIN_TEACHER
+  SUB_TEACHER
+  STUDENT
+}
+
+enum GuardianRelationship {
+  MOTHER
+  FATHER
+  LEGAL_GUARDIAN
+  GRANDPARENT
+  SIBLING
+  OTHER
+}
+
+model User {
+  id                 String     @id @default(uuid()) @db.Uuid
+  fullName           String     @map("full_name") @db.VarChar(120)
+  /// E.164 format, e.g. +919876543210. Login identifier; never used as a key.
+  phone              String     @unique @db.VarChar(16)
+  email              String?    @db.VarChar(254)
+  /// Set when an admin confirms the email (self-service verification is pending).
+  emailVerifiedAt    DateTime?  @map("email_verified_at")
+  passwordHash       String     @map("password_hash")
+  mustChangePassword Boolean    @default(false) @map("must_change_password")
+  passwordChangedAt  DateTime?  @map("password_changed_at")
+  status             UserStatus @default(ACTIVE)
+  createdAt          DateTime   @default(now()) @map("created_at")
+  updatedAt          DateTime   @updatedAt @map("updated_at")
+  lastLoginAt        DateTime?  @map("last_login_at")
+  /// Private photo file; served only through authorized endpoints.
+  profilePhotoFileId String?    @unique @map("profile_photo_file_id") @db.Uuid
+
+  profilePhoto        StoredFile?             @relation("UserProfilePhoto", fields: [profilePhotoFileId], references: [id], onDelete: SetNull)
+  adminProfile        AdminProfile?
+  teacherProfile      TeacherProfile?
+  studentProfile      StudentProfile?
+  sessions            AuthSession[]
+  passwordResetTokens PasswordResetToken[]
+  auditLogs           AuditLog[]
+  uploadedFiles       StoredFile[]            @relation("FileUploadedBy")
+  assignmentsMade     TeacherAssignment[]     @relation("AssignmentAssignedBy")
+  recommendationsMade TeacherRecommendation[] @relation("RecommendationBy")
+
+  @@index([status])
+  @@index([email])
+  @@index([createdAt])
+  @@map("users")
+}
+
+model AdminProfile {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @unique @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@map("admin_profiles")
+}
+
+model TeacherProfile {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @unique @map("user_id") @db.Uuid
+  /// Elevated academic permissions (MAIN_TEACHER). False = SUB_TEACHER.
+  isMainTeacher Boolean  @default(false) @map("is_main_teacher")
+  qualification String?  @db.VarChar(255)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  user                    User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  teacherSkills           TeacherSkill[]
+  assignments             TeacherAssignment[]
+  recommendationsReceived TeacherRecommendation[]
+  demoSlots               DemoSlot[]
+  demoEvaluations         DemoEvaluation[]        @relation("EvaluationBy")
+  demoRecommendations     DemoEvaluation[]        @relation("EvaluationRecommends")
+  primaryBatches          Batch[]
+  batchSubstitutes        BatchSubstitute[]
+  scheduledSessions       ClassSession[]          @relation("SessionScheduledTeacher")
+  actualSessions          ClassSession[]          @relation("SessionActualTeacher")
+
+  @@index([isMainTeacher])
+  @@map("teacher_profiles")
+}
+
+model StudentProfile {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @unique @map("user_id") @db.Uuid
+  dateOfBirth DateTime @map("date_of_birth") @db.Date
+  /// Location is restricted: visible to Admin, Main Teacher and the student only.
+  area        String?  @db.VarChar(120)
+  city        String?  @db.VarChar(80)
+  state       String?  @db.VarChar(80)
+  pinCode     String?  @map("pin_code") @db.VarChar(10)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  user               User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  guardians          Guardian[]
+  emergencyContacts  EmergencyContact[]
+  enrollments        Enrollment[]
+  identityDocuments  IdentityDocument[]
+  convertedFromLeads Lead[]
+
+  @@index([city])
+  @@map("student_profiles")
+}
+
+/// Legal guardian of a student. Required (at least one) when the student is under 18.
+model Guardian {
+  id                  String               @id @default(uuid()) @db.Uuid
+  studentProfileId    String               @map("student_profile_id") @db.Uuid
+  name                String               @db.VarChar(120)
+  relationship        GuardianRelationship
+  phone               String               @db.VarChar(16)
+  email               String?              @db.VarChar(254)
+  /// { consentGiven, consentedAt, method, recordedByUserId, notes? }
+  consentMetadata     Json?                @map("consent_metadata")
+  /// Guardians are deactivated, never deleted, to preserve consent history.
+  deactivatedAt       DateTime?            @map("deactivated_at")
+  deactivatedByUserId String?              @map("deactivated_by_user_id") @db.Uuid
+  deactivationReason  String?              @map("deactivation_reason") @db.VarChar(500)
+  createdAt           DateTime             @default(now()) @map("created_at")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+
+  studentProfile StudentProfile @relation(fields: [studentProfileId], references: [id], onDelete: Cascade)
+
+  @@index([studentProfileId, deactivatedAt])
+  @@map("guardians")
+}
+
+/// Who to call in an emergency. Deliberately separate from Guardian.
+model EmergencyContact {
+  id               String   @id @default(uuid()) @db.Uuid
+  studentProfileId String   @map("student_profile_id") @db.Uuid
+  name             String   @db.VarChar(120)
+  relationship     String   @db.VarChar(60)
+  phone            String   @db.VarChar(16)
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  studentProfile StudentProfile @relation(fields: [studentProfileId], references: [id], onDelete: Cascade)
+
+  @@index([studentProfileId])
+  @@map("emergency_contacts")
+}
+
+/// A refresh-token session. The refresh token is `<sessionId>.<secret>`; only the
+/// SHA-256 of the secret is stored. Rotated on every refresh.
+model AuthSession {
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  refreshTokenHash  String    @map("refresh_token_hash") @db.VarChar(64)
+  /// Hash of the previous token, accepted briefly to tolerate concurrent tab refreshes.
+  previousTokenHash String?   @map("previous_token_hash") @db.VarChar(64)
+  rotatedAt         DateTime? @map("rotated_at")
+  rememberMe        Boolean   @default(false) @map("remember_me")
+  expiresAt         DateTime  @map("expires_at")
+  revokedAt         DateTime? @map("revoked_at")
+  revokedReason     String?   @map("revoked_reason") @db.VarChar(64)
+  userAgent         String?   @map("user_agent") @db.VarChar(512)
+  ipAddress         String?   @map("ip_address") @db.VarChar(64)
+  lastUsedAt        DateTime  @default(now()) @map("last_used_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("auth_sessions")
+}
+
+/// Single-use, expiring password-reset token. Only the SHA-256 hash is stored.
+model PasswordResetToken {
+  id          String    @id @default(uuid()) @db.Uuid
+  userId      String    @map("user_id") @db.Uuid
+  tokenHash   String    @unique @map("token_hash") @db.VarChar(64)
+  expiresAt   DateTime  @map("expires_at")
+  usedAt      DateTime? @map("used_at")
+  requestedIp String?   @map("requested_ip") @db.VarChar(64)
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+/// Append-only record of security-relevant and administrative actions.
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  actorUserId String?  @map("actor_user_id") @db.Uuid
+  actorRoles  Role[]   @map("actor_roles")
+  action      String   @db.VarChar(64)
+  entityType  String   @map("entity_type") @db.VarChar(64)
+  entityId    String?  @map("entity_id") @db.Uuid
+  reason      String?  @db.VarChar(500)
+  metadata    Json?
+  ipAddress   String?  @map("ip_address") @db.VarChar(64)
+  userAgent   String?  @map("user_agent") @db.VarChar(512)
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+
+  @@index([entityType, entityId])
+  @@index([actorUserId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Module 2 & 3 — Skills, enrollments, teacher qualification and assignment
+// ---------------------------------------------------------------------------
+
+enum SkillStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum EnrollmentStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum RecommendationStatus {
+  PENDING
+  ACCEPTED
+  DISMISSED
+}
+
+enum StoredFilePurpose {
+  PROFILE_PHOTO
+  IDENTITY_DOCUMENT
+}
+
+enum IdentityDocumentType {
+  AADHAAR
+  PAN
+  PASSPORT
+  DRIVING_LICENSE
+  VOTER_ID
+  OTHER
+}
+
+/// Teachable skill catalog (Bharatanatyam, Guitar, ...). Never hard-deleted.
+model Skill {
+  id          String      @id @default(uuid()) @db.Uuid
+  name        String      @db.VarChar(80)
+  /// Lower-cased, hyphenated name; guarantees case-insensitive uniqueness.
+  slug        String      @unique @db.VarChar(80)
+  description String?     @db.VarChar(500)
+  status      SkillStatus @default(ACTIVE)
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+
+  enrollments   Enrollment[]
+  teacherSkills TeacherSkill[]
+  leads         Lead[]
+  demoSlots     DemoSlot[]
+  batches       Batch[]
+
+  @@index([status])
+  @@map("skills")
+}
+
+/// One student learning one skill. Unique per (student, skill); history is kept by status changes.
+model Enrollment {
+  id               String           @id @default(uuid()) @db.Uuid
+  studentProfileId String           @map("student_profile_id") @db.Uuid
+  skillId          String           @map("skill_id") @db.Uuid
+  status           EnrollmentStatus @default(ACTIVE)
+  enrolledAt       DateTime         @default(now()) @map("enrolled_at")
+  inactivatedAt    DateTime?        @map("inactivated_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
+
+  studentProfile     StudentProfile           @relation(fields: [studentProfileId], references: [id], onDelete: Restrict)
+  skill              Skill                    @relation(fields: [skillId], references: [id], onDelete: Restrict)
+  statusChanges      EnrollmentStatusChange[]
+  teacherAssignments TeacherAssignment[]
+  recommendations    TeacherRecommendation[]
+  batchMemberships   BatchMembership[]
+  rosterEntries      SessionRosterEntry[]
+  convertedFromLeads Lead[]
+  packages           Package[]
+  attendances        Attendance[]
+
+  @@unique([studentProfileId, skillId])
+  @@index([skillId, status])
+  @@map("enrollments")
+}
+
+/// Append-only enrollment status history.
+model EnrollmentStatusChange {
+  id              String            @id @default(uuid()) @db.Uuid
+  enrollmentId    String            @map("enrollment_id") @db.Uuid
+  fromStatus      EnrollmentStatus? @map("from_status")
+  toStatus        EnrollmentStatus  @map("to_status")
+  reason          String?           @db.VarChar(500)
+  changedByUserId String            @map("changed_by_user_id") @db.Uuid
+  createdAt       DateTime          @default(now()) @map("created_at")
+
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+
+  @@index([enrollmentId, createdAt])
+  @@map("enrollment_status_changes")
+}
+
+/// Teacher qualification for a skill. Removal sets removedAt (history preserved).
+model TeacherSkill {
+  id               String    @id @default(uuid()) @db.Uuid
+  teacherProfileId String    @map("teacher_profile_id") @db.Uuid
+  skillId          String    @map("skill_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at")
+  removedAt        DateTime? @map("removed_at")
+  removedByUserId  String?   @map("removed_by_user_id") @db.Uuid
+
+  teacherProfile TeacherProfile @relation(fields: [teacherProfileId], references: [id], onDelete: Restrict)
+  skill          Skill          @relation(fields: [skillId], references: [id], onDelete: Restrict)
+
+  @@unique([teacherProfileId, skillId])
+  @@index([skillId, removedAt])
+  @@map("teacher_skills")
+}
+
+/// Historical teacher-to-enrollment assignment. Rows are closed (endAt), never deleted.
+model TeacherAssignment {
+  id               String    @id @default(uuid()) @db.Uuid
+  enrollmentId     String    @map("enrollment_id") @db.Uuid
+  teacherProfileId String    @map("teacher_profile_id") @db.Uuid
+  assignedByUserId String    @map("assigned_by_user_id") @db.Uuid
+  startAt          DateTime  @default(now()) @map("start_at")
+  endAt            DateTime? @map("end_at")
+  reason           String?   @db.VarChar(500)
+  endedByUserId    String?   @map("ended_by_user_id") @db.Uuid
+  endReason        String?   @map("end_reason") @db.VarChar(500)
+  /// Equals enrollmentId while the assignment is open and NULL once ended. The unique
+  /// constraint therefore allows at most one open assignment per enrollment
+  /// (a CHECK constraint in the migration keeps it consistent with endAt).
+  openEnrollmentId String?   @unique @map("open_enrollment_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at")
+
+  enrollment     Enrollment     @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  teacherProfile TeacherProfile @relation(fields: [teacherProfileId], references: [id], onDelete: Restrict)
+  assignedBy     User           @relation("AssignmentAssignedBy", fields: [assignedByUserId], references: [id], onDelete: Restrict)
+
+  @@index([enrollmentId, startAt])
+  @@index([teacherProfileId, endAt])
+  @@map("teacher_assignments")
+}
+
+/// A Main Teacher recommendation. Never changes assignments by itself; an Admin accepts
+/// it (which executes a TeacherAssignment) or dismisses it.
+model TeacherRecommendation {
+  id                          String               @id @default(uuid()) @db.Uuid
+  enrollmentId                String               @map("enrollment_id") @db.Uuid
+  recommendedTeacherProfileId String               @map("recommended_teacher_profile_id") @db.Uuid
+  recommendedByUserId         String               @map("recommended_by_user_id") @db.Uuid
+  reason                      String?              @db.VarChar(500)
+  status                      RecommendationStatus @default(PENDING)
+  resolvedByUserId            String?              @map("resolved_by_user_id") @db.Uuid
+  resolvedAt                  DateTime?            @map("resolved_at")
+  resolutionNote              String?              @map("resolution_note") @db.VarChar(500)
+  assignmentId                String?              @map("assignment_id") @db.Uuid
+  createdAt                   DateTime             @default(now()) @map("created_at")
+
+  enrollment         Enrollment     @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  recommendedTeacher TeacherProfile @relation(fields: [recommendedTeacherProfileId], references: [id], onDelete: Restrict)
+  recommendedBy      User           @relation("RecommendationBy", fields: [recommendedByUserId], references: [id], onDelete: Restrict)
+
+  @@index([enrollmentId, status])
+  @@map("teacher_recommendations")
+}
+
+/// Metadata for a privately stored file. Bytes live in the storage adapter, never at a public URL.
+model StoredFile {
+  id               String            @id @default(uuid()) @db.Uuid
+  purpose          StoredFilePurpose
+  storageKey       String            @unique @map("storage_key") @db.VarChar(255)
+  originalName     String            @map("original_name") @db.VarChar(255)
+  mimeType         String            @map("mime_type") @db.VarChar(100)
+  sizeBytes        Int               @map("size_bytes")
+  sha256           String            @db.VarChar(64)
+  uploadedByUserId String            @map("uploaded_by_user_id") @db.Uuid
+  createdAt        DateTime          @default(now()) @map("created_at")
+
+  uploadedBy       User              @relation("FileUploadedBy", fields: [uploadedByUserId], references: [id], onDelete: Restrict)
+  profilePhotoOf   User?             @relation("UserProfilePhoto")
+  identityDocument IdentityDocument?
+
+  @@map("stored_files")
+}
+
+/// Government-issued ID document. Restricted to Admin / Main Teacher; every download is audited.
+model IdentityDocument {
+  id               String               @id @default(uuid()) @db.Uuid
+  studentProfileId String               @map("student_profile_id") @db.Uuid
+  fileId           String               @unique @map("file_id") @db.Uuid
+  documentType     IdentityDocumentType @map("document_type")
+  uploadedByUserId String               @map("uploaded_by_user_id") @db.Uuid
+  createdAt        DateTime             @default(now()) @map("created_at")
+  /// Revoked documents are retained (controlled retention), not deleted.
+  revokedAt        DateTime?            @map("revoked_at")
+  revokedByUserId  String?              @map("revoked_by_user_id") @db.Uuid
+  revokeReason     String?              @map("revoke_reason") @db.VarChar(500)
+
+  studentProfile StudentProfile @relation(fields: [studentProfileId], references: [id], onDelete: Restrict)
+  file           StoredFile     @relation(fields: [fileId], references: [id], onDelete: Restrict)
+
+  @@index([studentProfileId, revokedAt])
+  @@map("identity_documents")
+}
+
+// ---------------------------------------------------------------------------
+// Module 4 — Lead & Demo Management
+// ---------------------------------------------------------------------------
+
+enum LeadStatus {
+  NEW
+  CONTACTED
+  DEMO_BOOKED
+  DEMO_DONE
+  CONVERTED
+  CLOSED
+}
+
+enum LeadInteractionType {
+  PHONE_CALL
+  WHATSAPP
+  EMAIL
+  IN_PERSON
+  OTHER
+}
+
+enum LeadSourceStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum DemoMode {
+  ONE_TO_ONE
+  GROUP
+}
+
+enum DemoSlotStatus {
+  SCHEDULED
+  COMPLETED
+  CANCELLED
+}
+
+enum DemoBookingStatus {
+  BOOKED
+  ATTENDED
+  ABSENT
+  CANCELLED
+}
+
+enum DemoEvaluationStatus {
+  SUITABLE
+  NEEDS_PRACTICE
+  NOT_SUITABLE
+  FURTHER_EVALUATION_REQUIRED
+}
+
+/// Configurable list of enquiry sources (Website, Instagram, ...).
+model LeadSource {
+  id        String           @id @default(uuid()) @db.Uuid
+  name      String           @db.VarChar(60)
+  slug      String           @unique @db.VarChar(60)
+  status    LeadSourceStatus @default(ACTIVE)
+  sortOrder Int              @default(0) @map("sort_order")
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+
+  leads Lead[]
+
+  @@map("lead_sources")
+}
+
+/// A potential student. Never creates a User until it is explicitly converted.
+model Lead {
+  id                        String     @id @default(uuid()) @db.Uuid
+  fullName                  String     @map("full_name") @db.VarChar(120)
+  /// E.164. Not unique: a converted person may enquire again for another skill.
+  phone                     String     @db.VarChar(16)
+  email                     String?    @db.VarChar(254)
+  interestedSkillId         String     @map("interested_skill_id") @db.Uuid
+  sourceId                  String     @map("source_id") @db.Uuid
+  status                    LeadStatus @default(NEW)
+  lastContactAt             DateTime?  @map("last_contact_at")
+  nextFollowUpAt            DateTime?  @map("next_follow_up_at")
+  notes                     String?    @db.VarChar(2000)
+  closedReason              String?    @map("closed_reason") @db.VarChar(500)
+  /// Link to the identity created/reused at conversion.
+  convertedAt               DateTime?  @map("converted_at")
+  convertedStudentProfileId String?    @map("converted_student_profile_id") @db.Uuid
+  convertedEnrollmentId     String?    @map("converted_enrollment_id") @db.Uuid
+  createdByUserId           String     @map("created_by_user_id") @db.Uuid
+  createdAt                 DateTime   @default(now()) @map("created_at")
+  updatedAt                 DateTime   @updatedAt @map("updated_at")
+
+  interestedSkill         Skill              @relation(fields: [interestedSkillId], references: [id], onDelete: Restrict)
+  source                  LeadSource         @relation(fields: [sourceId], references: [id], onDelete: Restrict)
+  convertedStudentProfile StudentProfile?    @relation(fields: [convertedStudentProfileId], references: [id], onDelete: Restrict)
+  convertedEnrollment     Enrollment?        @relation(fields: [convertedEnrollmentId], references: [id], onDelete: Restrict)
+  interactions            LeadInteraction[]
+  statusChanges           LeadStatusChange[]
+  demoBookings            DemoBooking[]
+
+  @@index([status])
+  @@index([phone])
+  @@index([nextFollowUpAt])
+  @@index([createdAt])
+  @@index([interestedSkillId])
+  @@map("leads")
+}
+
+/// Append-only lead status history.
+model LeadStatusChange {
+  id              String      @id @default(uuid()) @db.Uuid
+  leadId          String      @map("lead_id") @db.Uuid
+  fromStatus      LeadStatus? @map("from_status")
+  toStatus        LeadStatus  @map("to_status")
+  reason          String?     @db.VarChar(500)
+  changedByUserId String      @map("changed_by_user_id") @db.Uuid
+  createdAt       DateTime    @default(now()) @map("created_at")
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Restrict)
+
+  @@index([leadId, createdAt])
+  @@map("lead_status_changes")
+}
+
+/// Append-only follow-up history. Notes are never overwritten.
+model LeadInteraction {
+  id              String              @id @default(uuid()) @db.Uuid
+  leadId          String              @map("lead_id") @db.Uuid
+  interactionType LeadInteractionType @map("interaction_type")
+  interactionDate DateTime            @map("interaction_date")
+  notes           String              @db.VarChar(2000)
+  nextFollowUpAt  DateTime?           @map("next_follow_up_at")
+  createdByUserId String              @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime            @default(now()) @map("created_at")
+
+  lead Lead @relation(fields: [leadId], references: [id], onDelete: Restrict)
+
+  @@index([leadId, interactionDate])
+  @@map("lead_interactions")
+}
+
+model DemoSlot {
+  id                   String         @id @default(uuid()) @db.Uuid
+  skillId              String         @map("skill_id") @db.Uuid
+  mainTeacherProfileId String         @map("main_teacher_profile_id") @db.Uuid
+  scheduledStartAt     DateTime       @map("scheduled_start_at")
+  durationMinutes      Int            @map("duration_minutes")
+  capacity             Int
+  mode                 DemoMode
+  status               DemoSlotStatus @default(SCHEDULED)
+  /// IANA time zone the slot was planned in (display + local-time semantics).
+  timezone             String         @db.VarChar(64)
+  notes                String?        @db.VarChar(1000)
+  cancelReason         String?        @map("cancel_reason") @db.VarChar(500)
+  createdByUserId      String         @map("created_by_user_id") @db.Uuid
+  createdAt            DateTime       @default(now()) @map("created_at")
+  updatedAt            DateTime       @updatedAt @map("updated_at")
+
+  skill       Skill          @relation(fields: [skillId], references: [id], onDelete: Restrict)
+  mainTeacher TeacherProfile @relation(fields: [mainTeacherProfileId], references: [id], onDelete: Restrict)
+  bookings    DemoBooking[]
+
+  @@index([scheduledStartAt])
+  @@index([mainTeacherProfileId, scheduledStartAt])
+  @@index([status])
+  @@map("demo_slots")
+}
+
+model DemoBooking {
+  id             String            @id @default(uuid()) @db.Uuid
+  leadId         String            @map("lead_id") @db.Uuid
+  demoSlotId     String            @map("demo_slot_id") @db.Uuid
+  status         DemoBookingStatus @default(BOOKED)
+  bookedAt       DateTime          @default(now()) @map("booked_at")
+  bookedByUserId String            @map("booked_by_user_id") @db.Uuid
+  notes          String?           @db.VarChar(1000)
+  cancelledAt    DateTime?         @map("cancelled_at")
+  cancelReason   String?           @map("cancel_reason") @db.VarChar(500)
+  /// "<demoSlotId>:<leadId>" while the booking is not cancelled, NULL once cancelled.
+  /// UNIQUE => a lead can hold at most one non-cancelled booking per slot (history kept).
+  activeKey      String?           @unique @map("active_key") @db.VarChar(80)
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  lead       Lead            @relation(fields: [leadId], references: [id], onDelete: Restrict)
+  demoSlot   DemoSlot        @relation(fields: [demoSlotId], references: [id], onDelete: Restrict)
+  evaluation DemoEvaluation?
+
+  @@index([demoSlotId, status])
+  @@index([leadId, status])
+  @@map("demo_bookings")
+}
+
+/// Immutable demo evaluation (one per booking). A recommended teacher is only a recommendation.
+model DemoEvaluation {
+  id                             String               @id @default(uuid()) @db.Uuid
+  demoBookingId                  String               @unique @map("demo_booking_id") @db.Uuid
+  evaluatedByTeacherProfileId    String               @map("evaluated_by_teacher_profile_id") @db.Uuid
+  evaluationStatus               DemoEvaluationStatus @map("evaluation_status")
+  skillLevel                     String               @map("skill_level") @db.VarChar(120)
+  learningReadiness              String?              @map("learning_readiness") @db.VarChar(500)
+  performanceNotes               String               @map("performance_notes") @db.VarChar(2000)
+  recommendation                 String               @db.VarChar(1000)
+  recommendedSubTeacherProfileId String?              @map("recommended_sub_teacher_profile_id") @db.Uuid
+  recommendationReason           String?              @map("recommendation_reason") @db.VarChar(500)
+  evaluatedAt                    DateTime             @default(now()) @map("evaluated_at")
+  createdAt                      DateTime             @default(now()) @map("created_at")
+
+  demoBooking           DemoBooking     @relation(fields: [demoBookingId], references: [id], onDelete: Restrict)
+  evaluatedBy           TeacherProfile  @relation("EvaluationBy", fields: [evaluatedByTeacherProfileId], references: [id], onDelete: Restrict)
+  recommendedSubTeacher TeacherProfile? @relation("EvaluationRecommends", fields: [recommendedSubTeacherProfileId], references: [id], onDelete: Restrict)
+
+  @@map("demo_evaluations")
+}
+
+// ---------------------------------------------------------------------------
+// Module 5 — Batches & Scheduling
+// ---------------------------------------------------------------------------
+
+enum BatchStatus {
+  UPCOMING
+  ACTIVE
+  COMPLETED
+  INACTIVE
+}
+
+enum BatchMembershipStatus {
+  ACTIVE
+  ENDED
+}
+
+enum BatchScheduleStatus {
+  ACTIVE
+  ENDED
+}
+
+enum ClassSessionType {
+  REGULAR
+  MAKE_UP
+}
+
+enum ClassSessionStatus {
+  SCHEDULED
+  COMPLETED
+  CANCELLED
+  RESCHEDULED
+}
+
+enum MeetingProvider {
+  GOOGLE_MEET
+  ZOOM
+  OTHER
+}
+
+/// Long-running teaching group. End date is mandatory; COMPLETED is terminal.
+model Batch {
+  id                      String      @id @default(uuid()) @db.Uuid
+  name                    String      @db.VarChar(120)
+  skillId                 String      @map("skill_id") @db.Uuid
+  primaryTeacherProfileId String      @map("primary_teacher_profile_id") @db.Uuid
+  startDate               DateTime    @map("start_date") @db.Date
+  endDate                 DateTime    @map("end_date") @db.Date
+  description             String?     @db.VarChar(1000)
+  status                  BatchStatus @default(UPCOMING)
+  createdByUserId         String      @map("created_by_user_id") @db.Uuid
+  createdAt               DateTime    @default(now()) @map("created_at")
+  updatedAt               DateTime    @updatedAt @map("updated_at")
+
+  skill          Skill             @relation(fields: [skillId], references: [id], onDelete: Restrict)
+  primaryTeacher TeacherProfile    @relation(fields: [primaryTeacherProfileId], references: [id], onDelete: Restrict)
+  memberships    BatchMembership[]
+  substitutes    BatchSubstitute[]
+  schedules      BatchSchedule[]
+  sessions       ClassSession[]
+
+  @@index([status])
+  @@index([skillId])
+  @@index([primaryTeacherProfileId])
+  @@index([startDate, endDate])
+  @@map("batches")
+}
+
+/// Historical enrollment-to-batch membership. At most one open membership per enrollment.
+model BatchMembership {
+  id               String                @id @default(uuid()) @db.Uuid
+  enrollmentId     String                @map("enrollment_id") @db.Uuid
+  batchId          String                @map("batch_id") @db.Uuid
+  startAt          DateTime              @default(now()) @map("start_at")
+  endAt            DateTime?             @map("end_at")
+  status           BatchMembershipStatus @default(ACTIVE)
+  assignedByUserId String                @map("assigned_by_user_id") @db.Uuid
+  reason           String?               @db.VarChar(500)
+  endedByUserId    String?               @map("ended_by_user_id") @db.Uuid
+  endReason        String?               @map("end_reason") @db.VarChar(500)
+  /// Equals enrollmentId while open, NULL once ended (UNIQUE + CHECK in migration).
+  openEnrollmentId String?               @unique @map("open_enrollment_id") @db.Uuid
+  createdAt        DateTime              @default(now()) @map("created_at")
+  updatedAt        DateTime              @updatedAt @map("updated_at")
+
+  enrollment Enrollment @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  batch      Batch      @relation(fields: [batchId], references: [id], onDelete: Restrict)
+
+  @@index([batchId, status])
+  @@index([enrollmentId, startAt])
+  @@map("batch_memberships")
+}
+
+/// Preferred substitute teachers. Removal is soft so the history survives.
+model BatchSubstitute {
+  id               String    @id @default(uuid()) @db.Uuid
+  batchId          String    @map("batch_id") @db.Uuid
+  teacherProfileId String    @map("teacher_profile_id") @db.Uuid
+  createdByUserId  String    @map("created_by_user_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at")
+  removedAt        DateTime? @map("removed_at")
+  removedByUserId  String?   @map("removed_by_user_id") @db.Uuid
+
+  batch          Batch          @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  teacherProfile TeacherProfile @relation(fields: [teacherProfileId], references: [id], onDelete: Restrict)
+
+  @@unique([batchId, teacherProfileId])
+  @@map("batch_substitutes")
+}
+
+/// Versioned weekly recurrence. Edits end-date the old row and create a new one.
+model BatchSchedule {
+  id              String              @id @default(uuid()) @db.Uuid
+  batchId         String              @map("batch_id") @db.Uuid
+  /// ISO weekday: 1 = Monday ... 7 = Sunday.
+  dayOfWeek       Int                 @map("day_of_week")
+  /// Local wall-clock start time "HH:MM" in `timezone`.
+  startTime       String              @map("start_time") @db.VarChar(5)
+  durationMinutes Int                 @map("duration_minutes")
+  timezone        String              @db.VarChar(64)
+  effectiveFrom   DateTime            @map("effective_from") @db.Date
+  effectiveUntil  DateTime?           @map("effective_until") @db.Date
+  status          BatchScheduleStatus @default(ACTIVE)
+  createdByUserId String              @map("created_by_user_id") @db.Uuid
+  endedByUserId   String?             @map("ended_by_user_id") @db.Uuid
+  endedAt         DateTime?           @map("ended_at")
+  endReason       String?             @map("end_reason") @db.VarChar(500)
+  /// The schedule version that replaced this one (when edited).
+  replacedById    String?             @map("replaced_by_id") @db.Uuid
+  createdAt       DateTime            @default(now()) @map("created_at")
+
+  batch    Batch          @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  sessions ClassSession[]
+
+  @@index([batchId, status])
+  @@map("batch_schedules")
+}
+
+/// Materialized class session. Times are UTC instants; never rewritten once communicated.
+model ClassSession {
+  id                          String             @id @default(uuid()) @db.Uuid
+  batchId                     String             @map("batch_id") @db.Uuid
+  /// Null for make-up and rescheduled sessions (created manually).
+  batchScheduleId             String?            @map("batch_schedule_id") @db.Uuid
+  sessionType                 ClassSessionType   @default(REGULAR) @map("session_type")
+  scheduledStartAt            DateTime           @map("scheduled_start_at")
+  scheduledEndAt              DateTime           @map("scheduled_end_at")
+  durationMinutes             Int                @map("duration_minutes")
+  /// Teacher planned for the session (batch primary at generation time). Never overwritten by substitutes.
+  scheduledTeacherProfileId   String             @map("scheduled_teacher_profile_id") @db.Uuid
+  /// Teacher who will actually conduct it (differs when a substitute is assigned).
+  actualTeacherProfileId      String             @map("actual_teacher_profile_id") @db.Uuid
+  status                      ClassSessionStatus @default(SCHEDULED)
+  originalSessionId           String?            @map("original_session_id") @db.Uuid
+  meetingProvider             MeetingProvider?   @map("meeting_provider")
+  meetingUrl                  String?            @map("meeting_url") @db.VarChar(500)
+  timezone                    String             @db.VarChar(64)
+  statusReason                String?            @map("status_reason") @db.VarChar(500)
+  statusChangedByUserId       String?            @map("status_changed_by_user_id") @db.Uuid
+  statusChangedAt             DateTime?          @map("status_changed_at")
+  createdByUserId             String?            @map("created_by_user_id") @db.Uuid
+  /// Set when attendance has been finalized (idempotency marker; also for cancelled sessions).
+  attendanceFinalizedAt       DateTime?          @map("attendance_finalized_at")
+  attendanceFinalizedByUserId String?            @map("attendance_finalized_by_user_id") @db.Uuid
+  createdAt                   DateTime           @default(now()) @map("created_at")
+  updatedAt                   DateTime           @updatedAt @map("updated_at")
+
+  batch            Batch                  @relation(fields: [batchId], references: [id], onDelete: Restrict)
+  batchSchedule    BatchSchedule?         @relation(fields: [batchScheduleId], references: [id], onDelete: Restrict)
+  scheduledTeacher TeacherProfile         @relation("SessionScheduledTeacher", fields: [scheduledTeacherProfileId], references: [id], onDelete: Restrict)
+  actualTeacher    TeacherProfile         @relation("SessionActualTeacher", fields: [actualTeacherProfileId], references: [id], onDelete: Restrict)
+  originalSession  ClassSession?          @relation("SessionReschedule", fields: [originalSessionId], references: [id], onDelete: Restrict)
+  rescheduledTo    ClassSession[]         @relation("SessionReschedule")
+  teacherChanges   SessionTeacherChange[]
+  rosterEntries    SessionRosterEntry[]
+  attendances      Attendance[]
+
+  /// Idempotent generation: one session per schedule occurrence.
+  @@unique([batchScheduleId, scheduledStartAt])
+  @@index([batchId, scheduledStartAt])
+  @@index([scheduledStartAt])
+  @@index([actualTeacherProfileId, scheduledStartAt])
+  @@index([status])
+  @@map("class_sessions")
+}
+
+/// Append-only history of the actual teacher of a session (substitutions).
+model SessionTeacherChange {
+  id                   String   @id @default(uuid()) @db.Uuid
+  classSessionId       String   @map("class_session_id") @db.Uuid
+  fromTeacherProfileId String   @map("from_teacher_profile_id") @db.Uuid
+  toTeacherProfileId   String   @map("to_teacher_profile_id") @db.Uuid
+  reason               String?  @db.VarChar(500)
+  changedByUserId      String   @map("changed_by_user_id") @db.Uuid
+  createdAt            DateTime @default(now()) @map("created_at")
+
+  classSession ClassSession @relation(fields: [classSessionId], references: [id], onDelete: Restrict)
+
+  @@index([classSessionId, createdAt])
+  @@map("session_teacher_changes")
+}
+
+/// Explicit roster (make-up sessions). Regular sessions derive their roster from batch memberships.
+model SessionRosterEntry {
+  id             String   @id @default(uuid()) @db.Uuid
+  classSessionId String   @map("class_session_id") @db.Uuid
+  enrollmentId   String   @map("enrollment_id") @db.Uuid
+  addedByUserId  String   @map("added_by_user_id") @db.Uuid
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  classSession ClassSession @relation(fields: [classSessionId], references: [id], onDelete: Restrict)
+  enrollment   Enrollment   @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+
+  @@unique([classSessionId, enrollmentId])
+  @@index([enrollmentId])
+  @@map("session_roster_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Platform settings (read at event time; effective values are snapshotted)
+// ---------------------------------------------------------------------------
+
+model SystemSetting {
+  key             String   @id @db.VarChar(80)
+  value           Json
+  updatedByUserId String?  @map("updated_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("system_settings")
+}
+
+// ---------------------------------------------------------------------------
+// Module 6 — Packages, unit ledger, payments, refunds, receipts
+// ---------------------------------------------------------------------------
+
+enum PackageStatus {
+  PENDING
+  ACTIVE
+  COMPLETED
+  EXPIRED
+  CANCELLED
+}
+
+enum LedgerEntryType {
+  GRANT
+  CONSUMPTION
+  REVERSAL
+  ADJUSTMENT
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK_TRANSFER
+  OTHER
+}
+
+enum PaymentAdjustmentType {
+  CORRECTION
+  WAIVER
+  OTHER
+}
+
+enum ExpiryChangeType {
+  EXTEND_DAYS
+  SET_DATE
+}
+
+enum ReceiptStatus {
+  ISSUED
+  VOIDED
+}
+
+/// Per-enrollment entitlement. Remaining units are ALWAYS derived from the ledger.
+model Package {
+  id                String        @id @default(uuid()) @db.Uuid
+  enrollmentId      String        @map("enrollment_id") @db.Uuid
+  /// Entitlement snapshot (granted on activation).
+  unitsTotal        Int           @map("units_total")
+  validityDays      Int           @map("validity_days")
+  amountDue         Decimal       @map("amount_due") @db.Decimal(12, 2)
+  currency          String        @default("INR") @db.VarChar(3)
+  status            PackageStatus @default(PENDING)
+  /// Inclusive validity window in the school time zone (set on activation).
+  startDate         DateTime?     @map("start_date") @db.Date
+  expiryDate        DateTime?     @map("expiry_date") @db.Date
+  activatedAt       DateTime?     @map("activated_at")
+  activatedByUserId String?       @map("activated_by_user_id") @db.Uuid
+  activationReason  String?       @map("activation_reason") @db.VarChar(500)
+  completedAt       DateTime?     @map("completed_at")
+  expiredAt         DateTime?     @map("expired_at")
+  cancelledAt       DateTime?     @map("cancelled_at")
+  cancelledByUserId String?       @map("cancelled_by_user_id") @db.Uuid
+  cancelReason      String?       @map("cancel_reason") @db.VarChar(500)
+  notes             String?       @db.VarChar(1000)
+  /// Package policy in effect at creation (units per duration, defaults).
+  policySnapshot    Json          @map("policy_snapshot")
+  /// = enrollmentId while PENDING or ACTIVE, NULL otherwise. UNIQUE => one open package per enrollment.
+  openEnrollmentId  String?       @unique @map("open_enrollment_id") @db.Uuid
+  createdByUserId   String        @map("created_by_user_id") @db.Uuid
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+
+  enrollment         Enrollment            @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  ledgerEntries      UnitLedgerEntry[]
+  expiryChanges      PackageExpiryChange[]
+  payments           Payment[]
+  paymentAdjustments PaymentAdjustment[]
+  refunds            Refund[]
+  receipts           Receipt[]
+  chargedAttendances Attendance[]
+
+  @@index([enrollmentId, createdAt])
+  @@index([status, expiryDate])
+  @@map("packages")
+}
+
+/// Append-only unit ledger (DB triggers forbid UPDATE/DELETE). SUM(units_delta) = remaining units.
+model UnitLedgerEntry {
+  id               String          @id @default(uuid()) @db.Uuid
+  packageId        String          @map("package_id") @db.Uuid
+  attendanceId     String?         @map("attendance_id") @db.Uuid
+  entryType        LedgerEntryType @map("entry_type")
+  unitsDelta       Int             @map("units_delta")
+  reason           String          @db.VarChar(500)
+  referenceEntryId String?         @map("reference_entry_id") @db.Uuid
+  correctionId     String?         @map("correction_id") @db.Uuid
+  /// grant:<pkg> | consumption:<attendance>:v<n> | reversal:<entry> | adjustment:<uuid>
+  idempotencyKey   String          @unique @map("idempotency_key") @db.VarChar(120)
+  createdByUserId  String?         @map("created_by_user_id") @db.Uuid
+  createdAt        DateTime        @default(now()) @map("created_at")
+
+  package        Package           @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  attendance     Attendance?       @relation(fields: [attendanceId], references: [id], onDelete: Restrict)
+  referenceEntry UnitLedgerEntry?  @relation("LedgerReversal", fields: [referenceEntryId], references: [id], onDelete: Restrict)
+  reversedBy     UnitLedgerEntry[] @relation("LedgerReversal")
+
+  @@index([packageId, createdAt])
+  @@index([attendanceId])
+  @@map("unit_ledger_entries")
+}
+
+/// Immutable expiry history.
+model PackageExpiryChange {
+  id                 String           @id @default(uuid()) @db.Uuid
+  packageId          String           @map("package_id") @db.Uuid
+  previousExpiryDate DateTime         @map("previous_expiry_date") @db.Date
+  newExpiryDate      DateTime         @map("new_expiry_date") @db.Date
+  changeType         ExpiryChangeType @map("change_type")
+  daysExtended       Int?             @map("days_extended")
+  reason             String           @db.VarChar(500)
+  changedByUserId    String           @map("changed_by_user_id") @db.Uuid
+  createdAt          DateTime         @default(now()) @map("created_at")
+
+  package Package @relation(fields: [packageId], references: [id], onDelete: Restrict)
+
+  @@index([packageId, createdAt])
+  @@map("package_expiry_changes")
+}
+
+/// Immutable money-in event (recorded after external collection).
+model Payment {
+  id                   String        @id @default(uuid()) @db.Uuid
+  packageId            String        @map("package_id") @db.Uuid
+  amount               Decimal       @db.Decimal(12, 2)
+  paymentMethod        PaymentMethod @map("payment_method")
+  methodDescription    String?       @map("method_description") @db.VarChar(120)
+  transactionReference String?       @map("transaction_reference") @db.VarChar(120)
+  paymentDate          DateTime      @map("payment_date") @db.Date
+  notes                String?       @db.VarChar(1000)
+  recordedByUserId     String        @map("recorded_by_user_id") @db.Uuid
+  createdAt            DateTime      @default(now()) @map("created_at")
+
+  package     Package             @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  adjustments PaymentAdjustment[]
+  refund      Refund?
+  receipts    Receipt[]
+
+  @@index([packageId, paymentDate])
+  @@index([paymentDate])
+  @@map("payments")
+}
+
+/// Immutable signed correction of a payment record: + credits net paid, - debits it.
+model PaymentAdjustment {
+  id              String                @id @default(uuid()) @db.Uuid
+  paymentId       String                @map("payment_id") @db.Uuid
+  packageId       String                @map("package_id") @db.Uuid
+  amount          Decimal               @db.Decimal(12, 2)
+  adjustmentType  PaymentAdjustmentType @map("adjustment_type")
+  reason          String                @db.VarChar(500)
+  createdByUserId String                @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime              @default(now()) @map("created_at")
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  package Package @relation(fields: [packageId], references: [id], onDelete: Restrict)
+
+  @@index([packageId])
+  @@index([paymentId])
+  @@map("payment_adjustments")
+}
+
+/// Full refund of one payment (V1). UNIQUE(payment_id) prevents duplicate refunds.
+model Refund {
+  id              String   @id @default(uuid()) @db.Uuid
+  paymentId       String   @unique @map("payment_id") @db.Uuid
+  packageId       String   @map("package_id") @db.Uuid
+  amount          Decimal  @db.Decimal(12, 2)
+  refundReference String?  @map("refund_reference") @db.VarChar(120)
+  reason          String   @db.VarChar(500)
+  refundDate      DateTime @map("refund_date") @db.Date
+  createdByUserId String   @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  payment Payment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  package Package @relation(fields: [packageId], references: [id], onDelete: Restrict)
+
+  @@index([packageId])
+  @@map("refunds")
+}
+
+/// Receipt for one payment. Snapshot-based; never edited; voided (not deleted) when wrong.
+model Receipt {
+  id                  String        @id @default(uuid()) @db.Uuid
+  receiptNumber       String        @unique @map("receipt_number") @db.VarChar(24)
+  paymentId           String        @map("payment_id") @db.Uuid
+  packageId           String        @map("package_id") @db.Uuid
+  issueDate           DateTime      @map("issue_date") @db.Date
+  issuedAt            DateTime      @default(now()) @map("issued_at")
+  amount              Decimal       @db.Decimal(12, 2)
+  paymentMethod       PaymentMethod @map("payment_method")
+  studentNameSnapshot String        @map("student_name_snapshot") @db.VarChar(120)
+  snapshot            Json
+  status              ReceiptStatus @default(ISSUED)
+  voidedAt            DateTime?     @map("voided_at")
+  voidReason          String?       @map("void_reason") @db.VarChar(500)
+  voidedByUserId      String?       @map("voided_by_user_id") @db.Uuid
+  /// The voided receipt this one corrects.
+  replacesReceiptId   String?       @unique @map("replaces_receipt_id") @db.Uuid
+  /// = paymentId while ISSUED. UNIQUE => at most one issued receipt per payment.
+  activePaymentId     String?       @unique @map("active_payment_id") @db.Uuid
+  createdByUserId     String        @map("created_by_user_id") @db.Uuid
+  createdAt           DateTime      @default(now()) @map("created_at")
+
+  payment    Payment  @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  package    Package  @relation(fields: [packageId], references: [id], onDelete: Restrict)
+  replaces   Receipt? @relation("ReceiptCorrection", fields: [replacesReceiptId], references: [id], onDelete: Restrict)
+  replacedBy Receipt? @relation("ReceiptCorrection")
+
+  @@index([issueDate])
+  @@index([paymentId])
+  @@map("receipts")
+}
+
+/// Daily receipt counter (resets per school-local date). Incremented atomically with UPSERT … RETURNING.
+model ReceiptSequence {
+  sequenceDate DateTime @id @map("sequence_date") @db.Date
+  lastNumber   Int      @map("last_number")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@map("receipt_sequences")
+}
+
+// ---------------------------------------------------------------------------
+// Module 7 — Attendance
+// ---------------------------------------------------------------------------
+
+enum AttendanceStatus {
+  UNMARKED
+  ATTENDED
+  STUDENT_CANCELLED
+  TEACHER_CANCELLED
+  NO_SHOW
+}
+
+/// One row per (session, enrollment). Units are consumed only at Admin finalization.
+model Attendance {
+  id                 String           @id @default(uuid()) @db.Uuid
+  classSessionId     String           @map("class_session_id") @db.Uuid
+  enrollmentId       String           @map("enrollment_id") @db.Uuid
+  status             AttendanceStatus @default(UNMARKED)
+  /// When the student told staff they would not attend (student cancellations).
+  notifiedAt         DateTime?        @map("notified_at")
+  cancellationReason String?          @map("cancellation_reason") @db.VarChar(500)
+  /// Internal staff note (never shown to students).
+  notes              String?          @db.VarChar(1000)
+  markedByUserId     String?          @map("marked_by_user_id") @db.Uuid
+  markedAt           DateTime?        @map("marked_at")
+  /// Attendance policy applied at finalization, plus the computed outcome.
+  policySnapshot     Json?            @map("policy_snapshot")
+  cancellationTiming String?          @map("cancellation_timing") @db.VarChar(10)
+  policyChargeUnits  Int?             @map("policy_charge_units")
+  overrideReason     String?          @map("override_reason") @db.VarChar(500)
+  chargeUnits        Int?             @map("charge_units")
+  chargedPackageId   String?          @map("charged_package_id") @db.Uuid
+  finalizedAt        DateTime?        @map("finalized_at")
+  finalizedByUserId  String?          @map("finalized_by_user_id") @db.Uuid
+  /// Incremented by each post-finalization correction (feeds ledger idempotency keys).
+  version            Int              @default(0)
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+
+  classSession   ClassSession           @relation(fields: [classSessionId], references: [id], onDelete: Restrict)
+  enrollment     Enrollment             @relation(fields: [enrollmentId], references: [id], onDelete: Restrict)
+  chargedPackage Package?               @relation(fields: [chargedPackageId], references: [id], onDelete: Restrict)
+  ledgerEntries  UnitLedgerEntry[]
+  corrections    AttendanceCorrection[]
+
+  @@unique([classSessionId, enrollmentId])
+  @@index([enrollmentId])
+  @@index([status])
+  @@map("attendance")
+}
+
+/// Immutable record of a post-finalization correction.
+model AttendanceCorrection {
+  id                  String           @id @default(uuid()) @db.Uuid
+  attendanceId        String           @map("attendance_id") @db.Uuid
+  previousStatus      AttendanceStatus @map("previous_status")
+  newStatus           AttendanceStatus @map("new_status")
+  previousChargeUnits Int              @map("previous_charge_units")
+  newChargeUnits      Int              @map("new_charge_units")
+  previousPackageId   String?          @map("previous_package_id") @db.Uuid
+  newPackageId        String?          @map("new_package_id") @db.Uuid
+  reversalEntryId     String?          @map("reversal_entry_id") @db.Uuid
+  replacementEntryId  String?          @map("replacement_entry_id") @db.Uuid
+  /// Full prior attendance state (policy snapshot, timing, override, notified time).
+  previousSnapshot    Json             @map("previous_snapshot")
+  reason              String           @db.VarChar(500)
+  correctedByUserId   String           @map("corrected_by_user_id") @db.Uuid
+  createdAt           DateTime         @default(now()) @map("created_at")
+
+  attendance Attendance @relation(fields: [attendanceId], references: [id], onDelete: Restrict)
+
+  @@index([attendanceId, createdAt])
+  @@map("attendance_corrections")
+}
